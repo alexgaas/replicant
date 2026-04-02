@@ -1,0 +1,64 @@
+services:
+  zookeeper:
+    image: zookeeper:3.8
+    container_name: replicant-zookeeper
+    ports:
+      - "2181:2181"
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+      ZOOKEEPER_SYNC_LIMIT: 2
+    volumes:
+      - zookeeper-data:/data
+      - zookeeper-logs:/datalog
+    networks:
+      - replicant-network
+    healthcheck:
+      test: ["CMD", "nc", "-z", "localhost", "2181"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  replicant-1:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: replicant-server-1
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./config/replicant-server-1.properties:/app/config/replicant-server.properties:ro
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    networks:
+      - replicant-network
+    environment:
+      - INSTANCE_ID=instance-1
+    command: ["./build/bin/replicant", "config/replicant-server.properties"]
+
+  replicant-2:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: replicant-server-2
+    ports:
+      - "8081:8080"
+    volumes:
+      - ./config/replicant-server-2.properties:/app/config/replicant-server.properties:ro
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    networks:
+      - replicant-network
+    environment:
+      - INSTANCE_ID=instance-2
+    command: ["./build/bin/replicant", "config/replicant-server.properties"]
+
+networks:
+  replicant-network:
+    driver: bridge
+
+volumes:
+  zookeeper-data:
+  zookeeper-logs:

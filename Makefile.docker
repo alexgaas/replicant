@@ -1,0 +1,76 @@
+.PHONY: help build up down restart logs test clean ps
+
+help:
+	@echo "Replicant Docker Cluster Commands:"
+	@echo ""
+	@echo "  make build    - Build Docker images"
+	@echo "  make up       - Start all services"
+	@echo "  make down     - Stop all services"
+	@echo "  make restart  - Restart all services"
+	@echo "  make logs     - View logs (all services)"
+	@echo "  make test     - Run cluster tests"
+	@echo "  make clean    - Stop and remove all containers and volumes"
+	@echo "  make ps       - Show running containers"
+	@echo ""
+	@echo "Individual service logs:"
+	@echo "  make logs-zk  - ZooKeeper logs"
+	@echo "  make logs-r1  - Replicant instance 1 logs"
+	@echo "  make logs-r2  - Replicant instance 2 logs"
+
+build:
+	docker-compose build
+
+up:
+	docker-compose up -d
+	@echo "Waiting for services to start..."
+	@sleep 5
+	@docker-compose ps
+	@echo ""
+	@echo "Cluster is ready!"
+	@echo "  Instance 1: http://localhost:8080"
+	@echo "  Instance 2: http://localhost:8081"
+	@echo "  ZooKeeper:  localhost:2181"
+
+down:
+	docker-compose down
+
+restart:
+	docker-compose restart
+
+logs:
+	docker-compose logs -f
+
+logs-zk:
+	docker-compose logs -f zookeeper
+
+logs-r1:
+	docker-compose logs -f replicant-1
+
+logs-r2:
+	docker-compose logs -f replicant-2
+
+test:
+	./scripts/test_cluster.sh
+
+clean:
+	docker-compose down -v
+	@echo "All containers and volumes removed"
+
+ps:
+	docker-compose ps
+
+# Quick test commands
+test-add-data:
+	@echo "Adding data to instance 1..."
+	@curl -s http://localhost:8080/add_data
+	@echo "Adding data to instance 2..."
+	@curl -s http://localhost:8081/add_data
+	@echo "Done"
+
+test-sync:
+	@echo "Triggering synchronization on both instances..."
+	@curl -s http://localhost:8080/synchronize &
+	@curl -s http://localhost:8081/synchronize &
+	@sleep 2
+	@echo "Checking logs..."
+	@docker-compose logs | grep "Synchronizing.*rows" | tail -5

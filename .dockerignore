@@ -1,0 +1,11 @@
+build/
+.git/
+.gitignore
+*.md
+.DS_Store
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+*.log

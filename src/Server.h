@@ -44,7 +44,6 @@ public:
     /// Thread pool for service tasks
     boost::asio::thread_pool service_thread_pool;
 
-    Poco::FastMutex global_lock;
     Poco::FastMutex status_lock;
     /// Mutex for replicas sync
     Poco::FastMutex synchronize_replicas_lock;

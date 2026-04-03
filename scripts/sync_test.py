@@ -40,7 +40,7 @@ def get_data(instance_url: str) -> dict:
         return {}
 
 
-def print_colored_comparison(data1: dict, data2: dict):
+def print_comparison(data1: dict, data2: dict):
     """Print comparison of data from two instances"""
 
     print()
@@ -77,7 +77,7 @@ def run_basic(text: str):
 
     # Trigger synchronization
     print("Triggering synchronization...")
-    trigger_sync(instance2)
+    trigger_sync(instance1)
 
     # Wait for sync to complete
     time.sleep(2)
@@ -87,7 +87,7 @@ def run_basic(text: str):
     data2 = get_data(instance2)
 
     # Print comparison
-    print_colored_comparison(data1, data2)
+    print_comparison(data1, data2)
 
 
 def run_concurrent(text: str):
@@ -121,7 +121,7 @@ def run_concurrent(text: str):
     data2 = get_data(instance2)
 
     # Print comparison
-    print_colored_comparison(data1, data2)
+    print_comparison(data1, data2)
 
 
 def main():

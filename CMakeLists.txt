@@ -32,6 +32,9 @@ set(SOURCES
 # Executable
 add_executable(replicant ${SOURCES})
 
+# Define THREADED for multi-threaded ZooKeeper API
+target_compile_definitions(replicant PRIVATE THREADED)
+
 # Link libraries
 target_link_libraries(replicant
     ${Poco_LIBRARIES}

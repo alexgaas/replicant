@@ -16,6 +16,7 @@
 #include <Poco/LogStream.h>
 
 #include <zk/Lock.h>
+#include <zk/ZooKeeperHolder.h>
 
 #include <boost/asio/post.hpp>
 
@@ -60,56 +61,97 @@ void Server::synchronizeReplicasTask(){
     log->information("Synchronizing " + std::to_string(total_rows) + " rows, "
         + std::to_string(total_bytes) + " bytes");
 
-    if (zookeeper_holder && zookeeper_holder->isInitialized()){
-        // Create distributed lock for synchronization
+    if (!zookeeper_holder || !zookeeper_holder->isInitialized()){
+        log->error("ZooKeeper not initialized, cannot perform synchronization");
 
-        try{
-            const auto zk_lock = std::make_unique<zk::Lock>(
-                zookeeper_holder,
-                zk_lock_prefix,
-                "synchronize",
-                "Replicant server synchronization"
-            );
+        // Put data back for next attempt
+        Poco::FastMutex::ScopedLock lock(status_lock);
+        for (auto & chunk : data_to_sync){
+            replica_synchronization_data.push_back(std::move(chunk));
+        }
 
-            if (zk_lock->tryLock()){
-                log->information("ZooKeeper lock acquired, performing synchronization");
+        synchronize_replicas_lock.unlock();
+        return;
+    }
 
-                // Protected synchronization work
-                // Write data to ZooKeeper log or replicate to other instances
-                // In production: serialize data_to_sync and write to ZK log
-                log->information("Data synchronized to ZooKeeper log");
+    // Create distributed lock for synchronization
+    try{
+        const auto zk_lock = std::make_unique<zk::Lock>(
+            zookeeper_holder,
+            zk_lock_prefix,
+            "synchronize",
+            "Replicant server synchronization",
+            true  // create_parent_path
+        );
 
-                log->information("Synchronization complete with ZK lock");
+        if (zk_lock->tryLock()){
+            log->information("ZooKeeper lock acquired, performing synchronization");
+
+            // Write data to ZooKeeper replication log
+            try{
+                if (auto zh = zookeeper_holder->getZooKeeperUnsafe()){
+                    // Ensure log path exists
+                    std::string log_path = zk_lock_prefix + "/log";
+                    int rc = zoo_create(zh, log_path.c_str(), nullptr, 0,
+                        &ZOO_OPEN_ACL_UNSAFE, 0, nullptr, 0);
+                    if (rc != ZOK && rc != ZNODEEXISTS){
+                        log->warning("Failed to create ZK log path: " + std::string(zerror(rc)));
+                    }
+
+                    // Write each chunk as a sequential node
+                    for (const auto & chunk : data_to_sync){
+                        std::string entry_path = log_path + "/entry-";
+                        char created_path[512];
+
+                        rc = zoo_create(zh, entry_path.c_str(),
+                            chunk.raw_input_data.data(),
+                            chunk.raw_input_data.size(),
+                            &ZOO_OPEN_ACL_UNSAFE,
+                            ZOO_SEQUENCE,
+                            created_path,
+                            sizeof(created_path));
+
+                        if (rc == ZOK){
+                            log->information("Wrote " + std::to_string(chunk.row_count) +
+                                " rows to ZK: " + std::string(created_path));
+                        }
+                        else{
+                            log->error("Failed to write to ZK log: " + std::string(zerror(rc)));
+                        }
+                    }
+
+                    log->information("Data synchronized to ZooKeeper log");
+                }
+            }
+            catch (const std::exception & e){
+                log->error("Exception writing to ZK log: " + std::string(e.what()));
+            }
+
+            log->information("Synchronization complete with ZK lock");
+        }
+        else{
+            if (auto status = zk_lock->tryCheck(); status == zk::Lock::LOCKED_BY_OTHER){
+                log->warning("Could not acquire ZK lock, synchronization already in progress by another process");
+
+                // Put data back for next attempt
+                Poco::FastMutex::ScopedLock lock(status_lock);
+                for (auto & chunk : data_to_sync){
+                    replica_synchronization_data.push_back(std::move(chunk));
+                }
             }
             else{
-                if (auto status = zk_lock->tryCheck(); status == zk::Lock::LOCKED_BY_OTHER){
-                    log->warning("Could not acquire ZK lock, synchronization already in progress by another process");
-
-                    // Put data back for next attempt
-                    Poco::FastMutex::ScopedLock lock(status_lock);
-                    for (auto & chunk : data_to_sync){
-                        replica_synchronization_data.push_back(std::move(chunk));
-                    }
-                }
-                else{
-                    log->warning("Could not acquire ZK lock, status: " + std::to_string(status));
-                }
-            }
-        }
-        catch (const std::exception & e){
-            log->error("Exception in ZK lock handling: " + std::string(e.what()));
-
-            // Put data back for next attempt
-            Poco::FastMutex::ScopedLock lock(status_lock);
-            for (auto & chunk : data_to_sync){
-                replica_synchronization_data.push_back(std::move(chunk));
+                log->warning("Could not acquire ZK lock, status: " + std::to_string(status));
             }
         }
     }
-    else{
-        log->warning("ZooKeeper not initialized, performing synchronization without ZK lock");
-        // Do sync work without ZK lock
-        log->information("Synchronization complete (no ZK lock)");
+    catch (const std::exception & e){
+        log->error("Exception in ZK lock handling: " + std::string(e.what()));
+
+        // Put data back for next attempt
+        Poco::FastMutex::ScopedLock lock(status_lock);
+        for (auto & chunk : data_to_sync){
+            replica_synchronization_data.push_back(std::move(chunk));
+        }
     }
 
     // Move synchronized data to storage for visibility
@@ -213,21 +255,6 @@ Poco::Net::HTTPRequestHandler * RequestHandlerFactory::createRequestHandler(cons
             // Handle POST with JSON body (custom text)
             return new AddDataHandler(server);
         }
-        if (request.getMethod() == Poco::Net::HTTPRequest::HTTP_GET){
-            // Handle GET (test data generation)
-            static uint64_t counter = 0;
-            for (int i = 0; i < 10; ++i){
-                uint64_t current_id = counter++;
-                InputRow row(
-                    static_cast<uint64_t>(std::time(nullptr)),
-                    current_id,
-                    "test_data_" + std::to_string(current_id)
-                );
-                server.addDataForReplication(row);
-            }
-
-            return new SynchronizeRequestHandler();
-        }
     }
     if (request.getMethod() == Poco::Net::HTTPRequest::HTTP_GET && request.getURI() == "/synchronize"){
         // Check if synchronization is needed and schedule if so
@@ -292,7 +319,7 @@ int Server::main(const std::vector<std::string>& /*args*/){
     auto * params = new Poco::Net::HTTPServerParams;
 
     params->setTimeout(Poco::Timespan(config.getInt("timeout", 60), 0));
-    params->setServerName("ping-server");
+    params->setServerName("replicant");
     params->setMaxQueued(128);
     params->setMaxThreads(config.getInt("max_threads", 128));
 

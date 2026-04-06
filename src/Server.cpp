@@ -87,60 +87,83 @@ void Server::synchronizeReplicasTask(){
         if (zk_lock->tryLock()){
             log->information("ZooKeeper lock acquired, performing synchronization");
 
-            // Write data to ZooKeeper replication log
-            try{
-                if (auto zh = zookeeper_holder->getZooKeeperUnsafe()){
-                    // Ensure log path exists
-                    std::string log_path = zk_lock_prefix + "/log";
-                    int rc = zoo_create(zh, log_path.c_str(), nullptr, 0,
-                        &ZOO_OPEN_ACL_UNSAFE, 0, nullptr, 0);
-                    if (rc != ZOK && rc != ZNODEEXISTS){
-                        log->warning("Failed to create ZK log path: " + std::string(zerror(rc)));
-                    }
-
-                    // Write each chunk as a sequential node
-                    for (const auto & chunk : data_to_sync){
-                        std::string entry_path = log_path + "/entry-";
-                        char created_path[512];
-
-                        rc = zoo_create(zh, entry_path.c_str(),
-                            chunk.raw_input_data.data(),
-                            chunk.raw_input_data.size(),
-                            &ZOO_OPEN_ACL_UNSAFE,
-                            ZOO_SEQUENCE,
-                            created_path,
-                            sizeof(created_path));
-
-                        if (rc == ZOK){
-                            log->information("Wrote " + std::to_string(chunk.row_count) +
-                                " rows to ZK: " + std::string(created_path));
-                        }
-                        else{
-                            log->error("Failed to write to ZK log: " + std::string(zerror(rc)));
-                        }
-                    }
-
-                    log->information("Data synchronized to ZooKeeper log");
+            // Move synchronized data to storage for visibility
+            {
+                Poco::FastMutex::ScopedLock lock(status_lock);
+                for (auto & chunk : data_to_sync){
+                    synchronized_data.push_back(chunk);
                 }
             }
-            catch (const std::exception & e){
-                log->error("Exception writing to ZK log: " + std::string(e.what()));
+
+            // Send data to other replica instances
+            std::string replica_url = config.getString("replica_url", "");
+            if (!replica_url.empty()){
+                try{
+                    // Deserialize data to send
+                    std::ostringstream json;
+                    json << R"({"rows":[)";
+
+                    bool first_row = true;
+                    for (const auto & chunk : data_to_sync){
+                        const char * ptr = chunk.raw_input_data.data();
+                        const char * end = ptr + chunk.raw_input_data.size();
+
+                        while (ptr < end){
+                            InputRow row;
+                            if (!row.readFromBinary(ptr, end))
+                                break;
+
+                            if (!first_row)
+                                json << ",";
+                            first_row = false;
+
+                            json << R"({"timestamp":)" << row.timestamp
+                                 << R"(,"user_id":)" << row.user_id
+                                 << R"(,"data":")" << row.data << R"("})";
+                        }
+                    }
+
+                    json << R"(]})";
+
+                    // Send HTTP POST to replica
+                    Poco::URI uri(replica_url + "/replicate");
+                    Poco::Net::HTTPClientSession session(uri.getHost(), uri.getPort());
+                    Poco::Net::HTTPRequest req(Poco::Net::HTTPRequest::HTTP_POST, uri.getPathAndQuery());
+                    req.setContentType("application/json");
+                    req.setContentLength(json.str().length());
+
+                    std::ostream& os = session.sendRequest(req);
+                    os << json.str();
+
+                    Poco::Net::HTTPResponse res;
+                    session.receiveResponse(res);
+
+                    if (res.getStatus() == Poco::Net::HTTPResponse::HTTP_OK){
+                        log->information("Successfully replicated data to " + replica_url);
+                    }
+                    else{
+                        log->warning("Failed to replicate to " + replica_url + ": " + std::to_string(res.getStatus()));
+                    }
+                }
+                catch (const std::exception & e){
+                    log->error("Exception during replication: " + std::string(e.what()));
+                }
             }
 
-            log->information("Synchronization complete with ZK lock");
+            log->information("Synchronization complete");
         }
         else{
             if (auto status = zk_lock->tryCheck(); status == zk::Lock::LOCKED_BY_OTHER){
                 log->warning("Could not acquire ZK lock, synchronization already in progress by another process");
-
-                // Put data back for next attempt
-                Poco::FastMutex::ScopedLock lock(status_lock);
-                for (auto & chunk : data_to_sync){
-                    replica_synchronization_data.push_back(std::move(chunk));
-                }
             }
             else{
                 log->warning("Could not acquire ZK lock, status: " + std::to_string(status));
+            }
+
+            // Put data back for next attempt
+            Poco::FastMutex::ScopedLock lock(status_lock);
+            for (auto & chunk : data_to_sync){
+                replica_synchronization_data.push_back(std::move(chunk));
             }
         }
     }
@@ -151,70 +174,6 @@ void Server::synchronizeReplicasTask(){
         Poco::FastMutex::ScopedLock lock(status_lock);
         for (auto & chunk : data_to_sync){
             replica_synchronization_data.push_back(std::move(chunk));
-        }
-    }
-
-    // Move synchronized data to storage for visibility
-    {
-        Poco::FastMutex::ScopedLock lock(status_lock);
-        for (auto & chunk : data_to_sync){
-            synchronized_data.push_back(chunk);
-        }
-    }
-
-    // Send data to other replica instances
-    std::string replica_url = config.getString("replica_url", "");
-    log->information("Replica URL from config: '" + replica_url + "'");
-    if (!replica_url.empty()){
-        try{
-            // Deserialize data to send
-            std::ostringstream json;
-            json << "{\"rows\":[";
-
-            bool first_row = true;
-            for (const auto & chunk : data_to_sync){
-                const char * ptr = chunk.raw_input_data.data();
-                const char * end = ptr + chunk.raw_input_data.size();
-
-                while (ptr < end){
-                    InputRow row;
-                    if (!row.readFromBinary(ptr, end))
-                        break;
-
-                    if (!first_row)
-                        json << ",";
-                    first_row = false;
-
-                    json << "{\"timestamp\":" << row.timestamp
-                         << ",\"user_id\":" << row.user_id
-                         << ",\"data\":\"" << row.data << "\"}";
-                }
-            }
-
-            json << "]}";
-
-            // Send HTTP POST to replica
-            Poco::URI uri(replica_url + "/replicate");
-            Poco::Net::HTTPClientSession session(uri.getHost(), uri.getPort());
-            Poco::Net::HTTPRequest req(Poco::Net::HTTPRequest::HTTP_POST, uri.getPathAndQuery());
-            req.setContentType("application/json");
-            req.setContentLength(json.str().length());
-
-            std::ostream& os = session.sendRequest(req);
-            os << json.str();
-
-            Poco::Net::HTTPResponse res;
-            session.receiveResponse(res);
-
-            if (res.getStatus() == Poco::Net::HTTPResponse::HTTP_OK){
-                log->information("Successfully replicated data to " + replica_url);
-            }
-            else{
-                log->warning("Failed to replicate to " + replica_url + ": " + std::to_string(res.getStatus()));
-            }
-        }
-        catch (const std::exception & e){
-            log->error("Exception during replication: " + std::string(e.what()));
         }
     }
 

@@ -41,8 +41,8 @@ void ReplicatedDataHandler::handleRequest(
 
     std::ostringstream json;
     json << "{\n";
-    json << "  \"status\": \"ok\",\n";
-    json << "  \"instance_id\": \"" << server.config.getString("instance_id", "unknown") << "\",\n";
+    json << R"(  "status": "ok",)" << "\n";
+    json << R"(  "instance_id": ")" << server.config.getString("instance_id", "unknown") << "\",\n";
 
     // Read synchronized data (data that has been replicated)
     RawInputDataChunks_t data_chunks;
@@ -62,10 +62,10 @@ void ReplicatedDataHandler::handleRequest(
         total_bytes += chunk.raw_input_data.size();
     }
 
-    json << "  \"chunks\": " << total_chunks << ",\n";
-    json << "  \"total_rows\": " << total_rows << ",\n";
-    json << "  \"total_bytes\": " << total_bytes << ",\n";
-    json << "  \"rows\": [\n";
+    json << R"(  "chunks": )" << total_chunks << ",\n";
+    json << R"(  "total_rows": )" << total_rows << ",\n";
+    json << R"(  "total_bytes": )" << total_bytes << ",\n";
+    json << R"(  "rows": [)" << "\n";
 
     // Deserialize and output rows
     bool first_row = true;
@@ -83,9 +83,9 @@ void ReplicatedDataHandler::handleRequest(
             first_row = false;
 
             json << "    {\n";
-            json << "      \"timestamp\": " << row.timestamp << ",\n";
-            json << "      \"user_id\": " << row.user_id << ",\n";
-            json << "      \"data\": \"" << row.data << "\"\n";
+            json << R"(      "timestamp": )" << row.timestamp << ",\n";
+            json << R"(      "user_id": )" << row.user_id << ",\n";
+            json << R"(      "data": ")" << row.data << "\"\n";
             json << "    }";
         }
     }

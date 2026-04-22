@@ -4,13 +4,10 @@ project(replicant-server)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# Find Poco libraries
 find_package(Poco REQUIRED COMPONENTS Foundation Util Net)
 
-# Find Boost libraries (header-only for asio)
 find_package(Boost REQUIRED)
 
-# ZooKeeper support (requires ClickHouse libraries)
 add_subdirectory(libs/zk)
 add_definitions(-DWITH_ZOOKEEPER)
 
